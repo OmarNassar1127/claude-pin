@@ -134,7 +134,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - **Re-pinning no longer wipes your note or name.** `/pin` (or `cpin pin`) on an already-pinned session used to overwrite `note`/`name` with empty values. It now only changes a field when you explicitly pass a new value, and reports `↺ already pinned` when nothing changed.
-- **Correct cwd resolution.** The project directory name is a lossy encoding of the path (every `/` becomes `-`, indistinguishable from a literal `-`), so paths like `~/Desktop/vloto-dashboard` were decoded wrongly and broke resume. The real `cwd` is now read from the transcript itself. Legacy pins with a bad cwd are self-healed on the next resume.
+- **Correct cwd resolution.** The project directory name is a lossy encoding of the path (every `/` becomes `-`, indistinguishable from a literal `-`), so paths like `~/Desktop/my-dashboard` were decoded wrongly and broke resume. The real `cwd` is now read from the transcript itself. Legacy pins with a bad cwd are self-healed on the next resume.
 
 ### Added
 
