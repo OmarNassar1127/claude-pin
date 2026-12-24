@@ -12,9 +12,13 @@ const ID2 = '99999999-8888-7777-6666-555555555555';
 const ID3 = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const encode = p => p.replace(/[^a-zA-Z0-9]/g, '-');
 
+const homes = [];
+process.on('exit', () => homes.forEach(h => fs.rmSync(h, { recursive: true, force: true })));
+
 class Env {
   constructor() {
     this.home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cpin-test-')));
+    homes.push(this.home);
     this.config = path.join(this.home, '.claude');
     this.cwd = path.join(this.home, 'my-proj');
     this.bin = path.join(this.home, 'bin');
