@@ -4,32 +4,33 @@
 
 ## What `claude-pin` reads
 
-- `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl` — your Claude Code session transcripts, **only the JSONL files for sessions you explicitly pin**. The reads are local file reads; nothing leaves your machine.
-- `~/.claude/settings.json` — to detect and (when you opt in via `cpin doctor --fix`) modify the `cleanupPeriodDays` setting.
+- `~/.claude/projects/*/<session-id>.jsonl`: transcripts of the sessions you pin. `cpin add` also reads the most recent sessions of all projects (50 by default) to show their titles. The optional reminder hook reads the transcript of the current session.
+- `~/.claude/settings.json`: to show or change the settings below.
 
 ## What `claude-pin` writes
 
-- `~/.claude/pinned-sessions.json` — your pin list. Contains the pin id, friendly name, working directory, optional note, and pin timestamp. Plain JSON, never transmitted.
-- `~/.claude/skills/{pin,unpin,pins,note}` — symbolic links into the installed `claude-pin` package directory, created by `cpin install`. These are Claude Code slash command definitions, not data.
-- `~/.claude/settings.json` — when you run `cpin doctor --fix`, the `cleanupPeriodDays` value is updated. No other settings are touched.
+- `~/.claude/pinned-sessions.json`: your pin list, with id, name, working directory, note and date.
+- `~/.claude/pinned-transcripts/`: a hard link to (or a copy of) the transcript of each pinned session. This keeps the full conversation after Claude Code deletes the original, until you unpin.
+- `~/.claude/projects/`: when you resume or unpin a session that Claude Code deleted, its transcript is put back here.
+- `~/.claude/skills/{pin,unpin,pins,note}`: links to the package, created by `cpin install`.
+- `~/.claude/settings.json`: only when you run `cpin doctor --fix` (`cleanupPeriodDays`), or add or remove the reminder hook.
+- An empty marker file in the system temp directory for each session that got the reminder.
 
 ## What `claude-pin` sends
 
-Nothing. The package has zero network code. It has zero third-party dependencies (pure Node standard library), so no transitive telemetry. You can verify this in [`package.json`](package.json) — the `dependencies` field is absent.
+Nothing about you or your sessions. `cpin update` runs `npm`, which contacts the npm registry. There is no other network use and there are no dependencies.
 
 ## Uninstalling
-
-Remove the symbolic links and the npm package:
 
 ```bash
 cpin uninstall
 npm uninstall -g claude-pin
 ```
 
-The pin store at `~/.claude/pinned-sessions.json` is left in place — delete it manually if you want.
+The pin list and the pinned transcripts stay. Delete `~/.claude/pinned-sessions.json` and `~/.claude/pinned-transcripts/` to remove them.
 
 ## Contact
 
 Questions about privacy or this policy: omar.portero.nassar1@gmail.com or file an issue at https://github.com/OmarNassar1127/claude-pin/issues.
 
-_Last updated: 2026-05-24._
+_Last updated: 2026-12-24._
