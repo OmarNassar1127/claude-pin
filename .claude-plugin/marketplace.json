@@ -1,0 +1,14 @@
+{
+  "name": "omarnassar",
+  "description": "The claude-pin plugin",
+  "owner": {
+    "name": "Omar Nassar"
+  },
+  "plugins": [
+    {
+      "name": "cpin",
+      "source": "./",
+      "description": "Keep the Claude Code sessions you pin from being deleted"
+    }
+  ]
+}
