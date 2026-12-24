@@ -78,6 +78,16 @@ test('no escape sequence reaches the terminal: old pin list, import error, unkno
   assert.ok(!outputs[0].includes('NaN'));
 });
 
+test('help and version change nothing', () => {
+  const env = new Env();
+  env.session(ID1);
+  env.write(env.storeFile, JSON.stringify({ version: 1, pins: [{ id: ID1 }] }));
+  const before = env.files();
+  for (const args of [['version'], ['--version'], ['help'], ['list', '--help']]) env.ok(...args);
+  assert.deepStrictEqual(env.files(), before);
+  assert.strictEqual(fs.existsSync(path.join(env.config, 'pinned-transcripts')), false);
+});
+
 test('names from Object.prototype are not commands', () => {
   for (const name of ['constructor', '__proto__', 'toString']) assert.match(new Env().run([name]).stderr, /Unknown command/);
 });

@@ -355,21 +355,23 @@ ${c(C.bold, 'Setup:')}
 `);
 }
 
+const showVersion = () => console.log(version());
+
 const cmds = {
   list: cmdList, resume: cmdResume, add: cmdAdd,
   pin: cmdPin, unpin: cmdUnpin, note: cmdNote, search: cmdSearch, prune: cmdPrune,
   export: cmdExport, import: cmdImport,
   install: cmdInstall, uninstall: cmdUninstall, config: cmdConfig, doctor: cmdDoctor, update: cmdUpdate,
-  version: () => console.log(version()), help,
+  version: showVersion, help,
   // Used by the Stop hook.
   'suggest-pin': cmdSuggestPin,
   // Older names, kept for good.
   ls: cmdList, pick: cmdResume, discover: cmdAdd, upgrade: cmdUpdate,
   'pin-current': cmdPin, 'unpin-current': cmdUnpin,
-  '--help': help, '-h': help, '--version': () => console.log(version()), '-v': () => console.log(version()),
+  '--help': help, '-h': help, '--version': showVersion, '-v': showVersion,
 };
 
-// Every command ends here, also after a resumed session closes: whatever the pin
+// Every command except help and version ends here, also after a resumed session closes: whatever the pin
 // list looks like now, the kept transcripts must match it.
 function syncAtExit() {
   try {
@@ -400,7 +402,7 @@ try {
   }
   if (cmds[cmd] === help || rest[0] === '--help' || rest[0] === '-h') help();
   else {
-    process.on('exit', syncAtExit);
+    if (cmds[cmd] !== showVersion) process.on('exit', syncAtExit);
     cmds[cmd](parseArgs(rest));
   }
 } catch (err) {
