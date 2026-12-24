@@ -1,5 +1,5 @@
 ---
-description: Pin the current Claude Code session so it survives the resume window. Use when the user asks to pin, bookmark, star, or favorite this session.
+description: Pin the current Claude Code session so Claude Code's clean-up does not delete it. Use when the user asks to pin, bookmark, star, or favorite this session.
 disable-model-invocation: true
 allowed-tools: Bash(cpin:*)
 argument-hint: "[name]"

@@ -167,3 +167,142 @@ test('readSessionInfo strips escape sequences from titles and search text', () =
   assert.ok(!info.searchText.includes('\x07'), 'searchText must not carry BEL');
   assert.match(info.aiTitle, /Red Title/);
 });
+
+// --- 0.8.0 ---
+
+const { spawnSync } = require('node:child_process');
+const settings = require('../lib/settings');
+
+// Like cpin(), but returns { status, stdout, stderr } and takes extra options.
+function cpinRaw(tmp, args, { env = {}, ...opts } = {}) {
+  return spawnSync(process.execPath, [CLI, ...args], {
+    env: { ...process.env, CLAUDE_CONFIG_DIR: tmp, NO_COLOR: '1', ...env },
+    encoding: 'utf8',
+    ...opts,
+  });
+}
+const keptFile = (tmp, projDir, id) => path.join(tmp, 'pinned-transcripts', path.basename(projDir), `${id}.jsonl`);
+
+test('a pinned transcript survives deletion of the original, with later messages', () => {
+  const { tmp, projDir, realCwd } = makeEnv();
+  const original = path.join(projDir, `${ID1}.jsonl`);
+  writeSession(projDir, ID1, realCwd);
+  cpin(tmp, ['pin', ID1, '--name', 'keeper']);
+  fs.appendFileSync(original, '{"type":"user","message":{"content":"written after the pin"}}\n');
+  fs.unlinkSync(original); // what Claude Code's clean-up does
+
+  assert.match(fs.readFileSync(keptFile(tmp, projDir, ID1), 'utf8'), /written after the pin/);
+  assert.match(cpin(tmp, ['list', '--plain']), /^● Test Title/);
+  assert.match(cpin(tmp, ['prune']), /Nothing to prune/);
+});
+
+test('a transcript that Claude Code replaced by a new file is kept again', () => {
+  const { tmp, projDir, realCwd } = makeEnv();
+  const original = path.join(projDir, `${ID1}.jsonl`);
+  writeSession(projDir, ID1, realCwd);
+  cpin(tmp, ['pin', ID1]);
+  fs.writeFileSync(original + '.new', fs.readFileSync(original, 'utf8') + '{"type":"replaced"}\n');
+  fs.renameSync(original + '.new', original);
+  cpin(tmp, ['list', '--plain']);
+  assert.match(fs.readFileSync(keptFile(tmp, projDir, ID1), 'utf8'), /replaced/);
+});
+
+test('unpin gives a deleted transcript back with a new date and drops the kept file', () => {
+  const { tmp, projDir, realCwd } = makeEnv();
+  const original = path.join(projDir, `${ID1}.jsonl`);
+  writeSession(projDir, ID1, realCwd);
+  cpin(tmp, ['pin', ID1]);
+  const old = new Date(Date.now() - 90 * 86400 * 1000);
+  fs.utimesSync(original, old, old);
+  fs.unlinkSync(original);
+  cpin(tmp, ['unpin', ID1]);
+  assert.ok(Date.now() - fs.statSync(original).mtimeMs < 60000);
+  assert.ok(!fs.existsSync(keptFile(tmp, projDir, ID1)));
+});
+
+test('restore puts the transcript back; a lost one gives null', () => {
+  const { tmp, projDir, realCwd } = makeEnv();
+  const original = path.join(projDir, `${ID1}.jsonl`);
+  writeSession(projDir, ID1, realCwd);
+  cpin(tmp, ['pin', ID1]);
+  fs.rmSync(projDir, { recursive: true });
+  const script = `const k=require(${JSON.stringify(path.join(__dirname, '..', 'lib', 'keep'))});console.log(k.restore('${ID1}'), k.restore('${ID2}'))`;
+  const out = execFileSync(process.execPath, ['-e', script], { env: { ...process.env, CLAUDE_CONFIG_DIR: tmp }, encoding: 'utf8' });
+  assert.strictEqual(out.trim(), `${original} null`);
+  assert.ok(fs.existsSync(original));
+});
+
+test('project directories are found for paths with dots, underscores and spaces', () => {
+  assert.strictEqual(session.encodeCwd('/a/my_app.v2 x'), '-a-my-app-v2-x');
+  const { tmp } = makeEnv();
+  const cwd = path.join(fs.realpathSync(tmp), 'my_app.v2');
+  fs.mkdirSync(cwd);
+  const projDir = path.join(tmp, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+  fs.mkdirSync(projDir, { recursive: true });
+  writeSession(projDir, ID1, cwd);
+  fs.writeFileSync(path.join(projDir, 'agent-1234.jsonl'), '{}\n'); // newer, but not a session
+  assert.match(cpinRaw(tmp, ['pin'], { cwd }).stdout, /pinned Test Title/);
+});
+
+test('an imported pin without a cwd does not break the list', () => {
+  const { tmp } = makeEnv();
+  const backup = path.join(tmp, 'b.json');
+  fs.writeFileSync(backup, JSON.stringify({ pins: [{ id: ID1, name: 'x' }] }));
+  assert.match(cpin(tmp, ['import', '--replace', backup]), /imported 1/); // flag before the file
+  assert.match(cpin(tmp, ['list', '--plain']), /unknown directory/);
+});
+
+test('install replaces its own dangling links and honours CLAUDE_CONFIG_DIR', () => {
+  const { tmp } = makeEnv();
+  const skills = path.join(tmp, 'skills');
+  fs.mkdirSync(skills);
+  fs.symlinkSync('/nope/node_modules/claude-pin/skills/pin', path.join(skills, 'pin'));
+  assert.strictEqual(cpinRaw(tmp, ['install']).status, 0);
+  assert.ok(fs.existsSync(path.join(skills, 'pin', 'SKILL.md')));
+});
+
+test('uninstall leaves links of other tools alone; --help changes nothing', () => {
+  const { tmp } = makeEnv();
+  const skills = path.join(tmp, 'skills');
+  fs.mkdirSync(path.join(tmp, 'mine'), { recursive: true });
+  fs.mkdirSync(skills);
+  fs.symlinkSync(path.join(tmp, 'mine'), path.join(skills, 'note'));
+  cpinRaw(tmp, ['install']);
+  cpin(tmp, ['uninstall', '--help']);
+  assert.deepStrictEqual(fs.readdirSync(skills).sort(), ['note', 'pin', 'pins', 'unpin']);
+  cpin(tmp, ['uninstall']);
+  assert.deepStrictEqual(fs.readdirSync(skills), ['note']);
+});
+
+test('settings.json stays a symlink and keeps its permissions', () => {
+  const { tmp } = makeEnv();
+  const target = path.join(tmp, 'dotfiles.json');
+  fs.writeFileSync(target, '{"theme":"dark"}', { mode: 0o600 });
+  fs.symlinkSync(target, path.join(tmp, 'settings.json'));
+  cpin(tmp, ['doctor', '--fix']);
+  assert.ok(fs.lstatSync(path.join(tmp, 'settings.json')).isSymbolicLink());
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { theme: 'dark', cleanupPeriodDays: settings.SAFE_RETENTION_DAYS });
+  assert.strictEqual(fs.statSync(target).mode & 0o777, 0o600);
+});
+
+test('suggest-pin sends one systemMessage per session', () => {
+  const { tmp, projDir } = makeEnv();
+  const lines = [];
+  for (let i = 0; i < 60; i++) lines.push(JSON.stringify({ type: 'user', timestamp: new Date(1.76e12 + i * 6e5).toISOString() }));
+  fs.writeFileSync(path.join(projDir, `${ID1}.jsonl`), lines.join('\n'));
+  const run = () => cpinRaw(tmp, ['suggest-pin'], { env: { TMPDIR: tmp }, input: JSON.stringify({ session_id: ID1 }) });
+  assert.match(JSON.parse(run().stdout).systemMessage, /60 msgs over 9h50m/);
+  assert.strictEqual(run().stdout, '');
+});
+
+test('without hard links a copy is kept and refreshed', () => {
+  const { tmp, projDir, realCwd } = makeEnv();
+  const original = path.join(projDir, `${ID1}.jsonl`);
+  writeSession(projDir, ID1, realCwd);
+  const script = `const fs=require('fs');fs.linkSync=()=>{throw new Error('EXDEV')};
+    const k=require(${JSON.stringify(path.join(__dirname, '..', 'lib', 'keep'))});
+    k.sync([{id:'${ID1}'}]);fs.appendFileSync(${JSON.stringify(original)},'later');k.sync([{id:'${ID1}'}]);`;
+  execFileSync(process.execPath, ['-e', script], { env: { ...process.env, CLAUDE_CONFIG_DIR: tmp } });
+  assert.strictEqual(fs.statSync(original).nlink, 1);
+  assert.match(fs.readFileSync(keptFile(tmp, projDir, ID1), 'utf8'), /later$/);
+});
