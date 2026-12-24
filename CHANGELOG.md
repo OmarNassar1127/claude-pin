@@ -4,6 +4,28 @@ All notable changes to claude-pin are documented here.
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## 0.8.0 (2026-12-24)
+
+### Fixed
+
+- **Pins now survive Claude Code's clean-up.** Until now a pin only stored the session id. If `cleanupPeriodDays` was not raised, Claude Code deleted the transcript after 30 days and the pin could not be resumed. A pin now holds a hard link to the transcript in `~/.claude/pinned-transcripts/`, and `cpin` puts the file back when you resume. Existing pins get their link the first time you run `cpin`. Transcripts that are already deleted cannot be recovered.
+- Projects with a dot, underscore, space or other special character in their path: `cpin pin` without an id found no session, and titles, activity and previews were missing.
+- The long-session reminder was never visible, because Claude Code hides stderr of a successful hook. It is now shown, once per session.
+- A session whose project directory is gone can be resumed. It opens in the current directory.
+- `cpin install` stopped with `EEXIST` on links left by an older installation, and ignored `CLAUDE_CONFIG_DIR`.
+- `cpin uninstall` removed links with the same names that belong to other tools.
+- Changing `settings.json` replaced a symlink with a normal file and reset its permissions.
+- `cpin list` stopped with an error after importing a pin without a `cwd`. `cpin import --replace FILE` did not read FILE.
+- `cpin <command> --help` ran the command. It now shows the help.
+- `cpin` stopped with a stack trace when `claude` was not on the `PATH`.
+
+### Changed
+
+- The plugin is now named `cpin` (commands `/cpin:pin` and so on), because Claude Code reserves names that start with `claude-`. The npm package keeps its name.
+- The repository is its own plugin marketplace. The README pointed to the community marketplace, which never listed this plugin and is now deprecated.
+- `cpin doctor` checks that each pin has its transcript. `cpin doctor --fix` still raises `cleanupPeriodDays`, but pins no longer need it.
+- Shorter README. PRIVACY.md now lists everything the tool reads and writes.
+
 ## 0.7.7 — 2026-06-09
 
 ### Security
