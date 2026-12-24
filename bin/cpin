@@ -2,83 +2,38 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { spawnSync, spawn } = require('child_process');
+const { spawnSync } = require('child_process');
 
 const store = require('../lib/store');
 const session = require('../lib/session');
 const settings = require('../lib/settings');
 const keep = require('../lib/keep');
+const { parseArgs, sessionId, fail } = require('../lib/args');
+const { cmdExport, cmdImport } = require('../lib/transfer');
+const { UUID_PATTERN, sanitize, stripControl } = require('../lib/text');
+const { C, c, relTime, shortenCwd, metaLine, displayName, describe } = require('../lib/ui');
+const { resumeAndExit, fzfInteractive, nodeTui, addTui } = require('../lib/picker');
+const { cmdInstall, cmdUninstall, cmdUpdate, onPath, version } = require('../lib/install');
 
-const C = {
-  reset: '\x1b[0m', dim: '\x1b[2m', bold: '\x1b[1m',
-  red: '\x1b[31m', green: '\x1b[32m', yellow: '\x1b[33m',
-  cyan: '\x1b[36m', gray: '\x1b[90m',
-};
-const supportsColor = process.stdout.isTTY && !process.env.NO_COLOR;
-const c = (code, s) => supportsColor ? `${code}${s}${C.reset}` : s;
-
-// Flags without a value, so `import --replace FILE` does not eat FILE.
-const BOOLEAN_FLAGS = new Set([
-  'check', 'fix', 'force', 'name-from-stdin', 'no-auto-suggest', 'plain',
-  'replace', 'reset', 'text-from-stdin', 'with-auto-suggest', 'yes',
-]);
-
-function parseArgs(argv) {
-  const out = { _: [] };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a.startsWith('--')) {
-      const eq = a.indexOf('=');
-      if (eq !== -1) { out[a.slice(2, eq)] = a.slice(eq + 1); }
-      else if (!BOOLEAN_FLAGS.has(a.slice(2)) && i + 1 < argv.length && !argv[i + 1].startsWith('--')) { out[a.slice(2)] = argv[++i]; }
-      else { out[a.slice(2)] = true; }
-    } else {
-      out._.push(a);
-    }
+// /pin and /note pass their text in a heredoc (see skills/). If that text holds the end
+// marker, the shell runs the rest of the text as commands as soon as cpin is done, and
+// Claude Code does not ask if the user allows all Bash commands. The marker is public, so
+// a text to paste can be made to do this. cpin runs first: it looks at the command of the
+// shell that started it, and stops that shell.
+const HEREDOC_END = 'CPIN_ARG_END_2c4f8a';
+function textFromStdin() {
+  let command = '';
+  try {
+    command = fs.readFileSync(`/proc/${process.ppid}/cmdline`, 'utf8');
+  } catch { // no /proc on macOS
+    command = spawnSync('/bin/ps', ['-ww', '-o', 'command=', '-p', String(process.ppid)], { encoding: 'utf8' }).stdout || '';
   }
-  return out;
-}
-
-function relTime(iso) {
-  const diff = (Date.now() - new Date(iso).getTime()) / 1000;
-  if (diff < 60) return `${Math.floor(diff)}s ago`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  if (diff < 86400 * 30) return `${Math.floor(diff / 86400)}d ago`;
-  return `${Math.floor(diff / 86400 / 30)}mo ago`;
-}
-
-function shortenCwd(raw) {
-  if (!raw) return '(unknown directory)'; // imported pins may lack one
-  const cwd = session.stripControl(raw);
-  const home = os.homedir();
-  return cwd.startsWith(home) ? '~' + cwd.slice(home.length) : cwd;
-}
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-function assertValidId(id) {
-  if (!UUID_RE.test(id)) throw new Error(`Refusing to act on non-UUID session id: ${JSON.stringify(id).slice(0, 80)}`);
-}
-
-function sanitize(raw, max = 200) {
-  if (typeof raw !== 'string') return null;
-  // Same control-char policy as transcript-derived text (C0+C1 incl. newlines):
-  // a multi-line note must not be able to spoof extra rows in `cpin list --plain`.
-  const cleaned = session.stripControl(raw);
-  if (!cleaned) return null;
-  return cleaned.slice(0, max);
-}
-const sanitizeName = sanitize;
-
-function metaLine(p) {
-  const touched = session.lastActivity(p);
-  const parts = [shortenCwd(p.cwd), 'pinned ' + relTime(p.pinned_at)];
-  if (touched) parts.push('last ' + relTime(new Date(touched).toISOString()));
-  return parts.join(' · ');
-}
-
-function displayName(pin) {
-  return session.liveTitle(pin) || pin.name || null;
+  if (command.split(HEREDOC_END).length > 3) {
+    console.error(`Refused: the text contains ${HEREDOC_END}. The lines after it would run as shell commands.`);
+    process.kill(process.ppid, 'SIGKILL');
+    process.exit(1);
+  }
+  return fs.readFileSync(0, 'utf8');
 }
 
 // Happens when /pin is the first message: Claude Code has not written the file yet.
@@ -86,96 +41,60 @@ function warnNoTranscript(id) {
   console.error(c(C.yellow, `! no transcript on disk yet for ${id.slice(0, 8)}. Run any cpin command after the first reply to keep it.`));
 }
 
-function cmdPin(args) {
-  const id = args._[0] || args.session || session.mostRecentSessionId(process.cwd());
-  if (!id) {
-    console.error(c(C.red, 'No session id given and none could be inferred from cwd.'));
-    process.exit(1);
-  }
-  assertValidId(id);
-  const cwd = args.cwd || process.cwd();
-  const found = session.findAnySessionFile(id);
+function newPin(id, found, cwd) {
   if (!found) warnNoTranscript(id);
-  let explicit = args.name || (typeof args._[1] === 'string' ? args._.slice(1).join(' ') : '');
-  if (args['name-from-stdin']) {
-    explicit = fs.readFileSync(0, 'utf8');
-  }
-  const explicitName = sanitizeName(explicit);
-  const noteProvided = args.note !== undefined;
-  const noteVal = noteProvided ? sanitize(args.note, 1000) : null;
-  const resolvedCwd = found?.cwd || cwd;
-
-  const data = store.load();
-  const existing = data.pins.find(p => p.id === id);
-
-  if (existing) {
-    // Re-pinning must never silently destroy an existing name or note: only touch
-    // a field when the user explicitly supplied a new value for it.
-    let changed = false;
-    if (explicitName && explicitName !== existing.name) { existing.name = explicitName; changed = true; }
-    if (noteProvided && noteVal !== existing.note) { existing.note = noteVal; changed = true; }
-    if (resolvedCwd && existing.cwd !== resolvedCwd) { existing.cwd = resolvedCwd; } // silent repair
-    store.save(data);
-    const label = displayName(existing) || id.slice(0, 8);
-    if (changed) {
-      console.log(c(C.green, '✓') + ` updated ${c(C.bold, label)} ${c(C.gray, '· ' + shortenCwd(existing.cwd))}`);
-    } else {
-      console.log(c(C.cyan, '↺') + ` already pinned ${c(C.bold, label)} ${c(C.gray, '· ' + shortenCwd(existing.cwd))}`);
-    }
-    return;
-  }
-
-  const fallback = session.readSessionTitle(found?.path);
-  const pin = {
+  return {
     id,
-    name: explicitName || sanitizeName(fallback) || null,
-    cwd: resolvedCwd,
-    note: noteVal,
+    name: sanitize(session.readSessionTitle(found?.path)),
+    cwd: found?.cwd || cwd,
+    note: null,
     pinned_at: new Date().toISOString(),
   };
-  data.pins.push(pin);
-  store.save(data);
-  console.log(c(C.green, '✓') + ` pinned ${c(C.bold, pin.name || id.slice(0, 8))} ${c(C.gray, '· ' + shortenCwd(pin.cwd))}`);
+}
+
+function cmdPin(args) {
+  const id = sessionId(args);
+  let explicit = args.name || args._.slice(1).join(' ');
+  if (args['name-from-stdin']) explicit = textFromStdin();
+  const name = sanitize(explicit);
+  const note = args.note !== undefined ? sanitize(args.note, 1000) : undefined;
+
+  console.log(store.update(data => {
+    const existing = data.pins.find(p => p.id === id);
+    const found = session.findAnySessionFile(id, existing?.cwd);
+    const pin = existing || newPin(id, found, args.cwd || process.cwd());
+    // Re-pinning must never silently destroy an existing name or note: only touch
+    // a field when the user explicitly supplied a new value for it.
+    const changed = (name && name !== pin.name) || (note !== undefined && note !== pin.note);
+    if (name) pin.name = name;
+    if (note !== undefined) pin.note = note;
+    if (existing && found) pin.cwd = found.cwd; // silent repair
+    if (!existing) data.pins.push(pin);
+    const mark = !existing ? c(C.green, '✓') + ' pinned' : changed ? c(C.green, '✓') + ' updated' : c(C.cyan, '↺') + ' already pinned';
+    const label = (existing ? displayName(pin) : pin.name) || id.slice(0, 8);
+    return `${mark} ${c(C.bold, label)} ${c(C.gray, '· ' + shortenCwd(pin.cwd))}`;
+  }));
 }
 
 function cmdNote(args) {
-  const id = args._[0] || args.session || session.mostRecentSessionId(process.cwd());
-  if (!id) { console.error(c(C.red, 'No session id given.')); process.exit(1); }
-  assertValidId(id);
-  let text = args.text;
-  if (args['text-from-stdin']) text = fs.readFileSync(0, 'utf8');
-  const clean = sanitize(text, 1000);
-  const data = store.load();
-  let pin = data.pins.find(p => p.id === id);
-  let autoPinned = false;
-  if (!pin) {
-    // Noting an unpinned session pins it on the spot — a note is worthless if the
-    // transcript it points at gets garbage-collected for lack of a pin.
-    const found = session.findAnySessionFile(id);
-    if (!found) warnNoTranscript(id);
-    const resolvedCwd = found?.cwd || process.cwd();
-    const fallback = session.readSessionTitle(found?.path);
-    pin = {
-      id,
-      name: sanitizeName(fallback) || null,
-      cwd: resolvedCwd,
-      note: null,
-      pinned_at: new Date().toISOString(),
-    };
-    data.pins.push(pin);
-    autoPinned = true;
-  }
-  pin.note = clean;
-  store.save(data);
-  const label = displayName(pin) || id.slice(0, 8);
-  if (autoPinned) {
-    if (clean) console.log(c(C.green, '✓') + ` pinned & noted ${c(C.bold, label)}: ${c(C.cyan, clean)}`);
-    else console.log(c(C.green, '✓') + ` pinned ${c(C.bold, label)}`);
-  } else if (clean) {
-    console.log(c(C.green, '✓') + ` note set for ${label}: ${c(C.cyan, clean)}`);
-  } else {
-    console.log(c(C.green, '✓') + ` note cleared for ${label}`);
-  }
+  const id = sessionId(args);
+  const clean = sanitize(args['text-from-stdin'] ? textFromStdin() : args.text, 1000);
+  console.log(store.update(data => {
+    let pin = data.pins.find(p => p.id === id);
+    const autoPinned = !pin;
+    if (!pin) {
+      // Noting an unpinned session pins it on the spot — a note is worthless if the
+      // transcript it points at gets garbage-collected for lack of a pin.
+      pin = newPin(id, session.findAnySessionFile(id), process.cwd());
+      data.pins.push(pin);
+    }
+    pin.note = clean;
+    const label = displayName(pin) || id.slice(0, 8);
+    if (autoPinned && clean) return c(C.green, '✓') + ` pinned & noted ${c(C.bold, label)}: ${c(C.cyan, clean)}`;
+    if (autoPinned) return c(C.green, '✓') + ` pinned ${c(C.bold, label)}`;
+    if (clean) return c(C.green, '✓') + ` note set for ${label}: ${c(C.cyan, clean)}`;
+    return c(C.green, '✓') + ` note cleared for ${label}`;
+  }));
 }
 
 const DEFAULT_AUTO_SUGGEST = { enabled: true, minMessages: 50, minDurationHours: 4 };
@@ -205,24 +124,27 @@ function cmdSuggestPin() {
   try {
     const raw = fs.readFileSync(0, 'utf8').trim();
     if (!raw) process.exit(0);
-    input = JSON.parse(raw);
+    input = JSON.parse(raw) || {};
   } catch {
     process.exit(0);
   }
-  const sessionId = input.session_id || input.sessionId;
+  const id = input.session_id || input.sessionId;
   const transcriptPath = input.transcript_path || input.transcriptPath;
-  if (!sessionId || !UUID_RE.test(sessionId)) process.exit(0);
+  if (!UUID_PATTERN.test(id || '')) process.exit(0);
+  // Stop fires after every reply, so remember which sessions had their nudge.
+  const marker = path.join(os.tmpdir(), `cpin-suggested-${id}`);
+  if (fs.existsSync(marker)) process.exit(0);
 
   const cfg = getAutoSuggestSettings();
   if (!cfg.enabled) process.exit(0);
 
   // Already pinned? nothing to suggest.
   const data = store.load();
-  if (data.pins.find(p => p.id === sessionId)) process.exit(0);
+  if (data.pins.find(p => p.id === id)) process.exit(0);
 
   let statsPath = transcriptPath;
   if (!statsPath || !fs.existsSync(statsPath)) {
-    const found = session.findAnySessionPath(sessionId);
+    const found = session.findAnySessionPath(id);
     if (!found) process.exit(0);
     statsPath = found;
   }
@@ -230,12 +152,7 @@ function cmdSuggestPin() {
   if (stats.messageCount < cfg.minMessages) process.exit(0);
   if (stats.durationMs < cfg.minDurationHours * 3600 * 1000) process.exit(0);
 
-  // Stop fires after every reply, so remember which sessions had their nudge.
-  try {
-    fs.writeFileSync(path.join(os.tmpdir(), `cpin-suggested-${sessionId}`), '', { flag: 'wx' });
-  } catch {
-    process.exit(0);
-  }
+  try { fs.writeFileSync(marker, '', { flag: 'wx' }); } catch { process.exit(0); }
 
   // Claude Code shows systemMessage to the user; it hides stderr of a hook that exits 0.
   const dur = formatDuration(stats.durationMs);
@@ -267,33 +184,26 @@ function cmdConfig(args) {
     return;
   }
 
-  const data = store.load();
-  if (args.reset) {
-    delete data.settings;
-    store.save(data);
-    console.log(c(C.green, '✓') + ' settings reset to defaults');
-    printCurrent();
-    return;
-  }
-  if (!data.settings) data.settings = {};
-  if (!data.settings.autoSuggest) data.settings.autoSuggest = {};
-  const a = data.settings.autoSuggest;
-  if (args['min-messages'] !== undefined) {
-    const n = parseInt(args['min-messages'], 10);
-    if (isNaN(n) || n <= 0) { console.error(c(C.red, '--min-messages must be a positive integer')); process.exit(1); }
-    a.minMessages = n;
-  }
-  if (args['min-duration-hours'] !== undefined) {
-    const h = parseFloat(args['min-duration-hours']);
-    if (isNaN(h) || h <= 0) { console.error(c(C.red, '--min-duration-hours must be a positive number')); process.exit(1); }
-    a.minDurationHours = h;
-  }
-  if (args['auto-suggest'] !== undefined) {
-    const v = String(args['auto-suggest']).toLowerCase();
-    a.enabled = !(v === 'off' || v === 'false' || v === '0' || v === 'no');
-  }
-  store.save(data);
-  console.log(c(C.green, '✓') + ' settings updated');
+  store.update(data => {
+    if (args.reset) { delete data.settings; return; }
+    data.settings = data.settings || {};
+    const a = data.settings.autoSuggest = data.settings.autoSuggest || {};
+    if (args['min-messages'] !== undefined) {
+      const n = parseInt(args['min-messages'], 10);
+      if (isNaN(n) || n <= 0) throw new Error('--min-messages must be a positive integer');
+      a.minMessages = n;
+    }
+    if (args['min-duration-hours'] !== undefined) {
+      const h = parseFloat(args['min-duration-hours']);
+      if (isNaN(h) || h <= 0) throw new Error('--min-duration-hours must be a positive number');
+      a.minDurationHours = h;
+    }
+    if (args['auto-suggest'] !== undefined) {
+      const v = String(args['auto-suggest']).toLowerCase();
+      a.enabled = !(v === 'off' || v === 'false' || v === '0' || v === 'no');
+    }
+  });
+  console.log(c(C.green, '✓') + (args.reset ? ' settings reset to defaults' : ' settings updated'));
   printCurrent();
 }
 
@@ -319,685 +229,91 @@ function cmdAdd(args) {
 }
 
 function cmdUnpin(args) {
-  const id = args._[0] || args.session || session.mostRecentSessionId(process.cwd());
-  if (!id) { console.error(c(C.red, 'No session id given.')); process.exit(1); }
-  assertValidId(id);
-  const removed = store.remove(id);
-  if (removed) console.log(c(C.green, '✓') + ` unpinned ${id.slice(0, 8)}`);
+  const id = sessionId(args);
+  if (store.remove(id)) console.log(c(C.green, '✓') + ` unpinned ${id.slice(0, 8)}`);
   else console.log(c(C.gray, `(no pin found for ${id.slice(0, 8)})`));
 }
 
+const LOST = 'no transcript: Claude Code deleted it, or the session has no reply yet';
+
 function plainList(pins) {
+  let lost = 0;
   for (const p of pins) {
-    const name = displayName(p) || c(C.gray, '(unnamed)');
     const exists = session.transcriptPath(p);
+    if (!exists) lost++;
     const marker = exists ? c(C.green, '●') : c(C.red, '✗');
-    console.log(`${marker} ${c(C.bold, name)} ${c(C.gray, p.id.slice(0, 8))}`);
+    console.log(`${marker} ${c(C.bold, displayName(p) || c(C.gray, '(unnamed)'))} ${c(C.gray, p.id.slice(0, 8))}`);
     console.log(`  ${c(C.dim, metaLine(p))}`);
     if (p.note) console.log(`  ${c(C.cyan, '› ' + p.note)}`);
   }
+  if (lost) console.log(c(C.dim, `✗ = ${LOST}. "cpin prune" removes these pins.`));
 }
 
-function resumeAndExit(pin) {
-  assertValidId(pin.id);
-  if (!keep.restore(pin.id)) {
-    console.error(c(C.red, '✗ the transcript of this session is gone, so it cannot be resumed'));
-    console.error(c(C.dim, `  drop the pin: cpin unpin ${pin.id}`));
-    process.exit(1);
-  }
-  let cwd = pin.cwd;
-  if (!fs.existsSync(cwd)) {
-    // Legacy pins stored a lossily-decoded cwd; recover the real one from the
-    // transcript and repair the store so this only ever happens once.
-    const found = session.findAnySessionFile(pin.id);
-    if (found && found.cwd !== pin.cwd && fs.existsSync(found.cwd)) {
-      cwd = found.cwd;
-      const data = store.load();
-      const stored = data.pins.find(p => p.id === pin.id);
-      if (stored) { stored.cwd = found.cwd; store.save(data); }
-    }
-  }
-  if (!fs.existsSync(cwd)) {
-    // Claude Code finds a session by id from any directory.
-    console.error(c(C.yellow, `! ${shortenCwd(cwd)} no longer exists, resuming in the current directory`));
-    cwd = process.cwd();
-  }
-  const name = displayName(pin) || pin.id.slice(0, 8);
-  console.log(c(C.green, '▶') + ` resuming ${c(C.bold, name)} ${c(C.gray, 'in ' + shortenCwd(cwd))}`);
-  const child = spawn('claude', ['--resume', pin.id], { cwd, stdio: 'inherit' });
-  child.on('error', err => {
-    console.error(c(C.red, 'Cannot start claude: ') + err.message);
-    process.exit(127);
-  });
-  child.on('exit', code => process.exit(code ?? 0));
-}
-
-function fzfInteractive(pins) {
-  const lines = pins.map(p => {
-    const info = session.readSessionInfo(session.transcriptPath(p));
-    const name = info.customTitle || info.aiTitle || p.name || '(unnamed)';
-    const clean = s => (s || '').replace(/[\t\n\r]/g, ' ');
-    // Column 6 (note + chat content) is searched by fzf but hidden from display
-    // via --with-nth, so a query can hit the conversation, not just the title.
-    const hidden = clean([p.note || '', info.searchText || ''].join(' '));
-    return [p.id, clean(name), shortenCwd(p.cwd), relTime(p.pinned_at), clean(info.searchText).slice(0, 80), hidden].join('\t');
-  });
-  const res = spawnSync('fzf', [
-    '--with-nth=2,3,4,5',
-    '--delimiter=\t',
-    '--prompt=pinned ▸ ',
-    '--header=enter: resume  ·  ctrl-d: unpin  ·  esc: quit',
-    '--expect=ctrl-d',
-    '--height=40%',
-    '--reverse',
-  ], { input: lines.join('\n'), stdio: ['pipe', 'pipe', 'inherit'], encoding: 'utf8' });
-  if (res.status === 130 || !res.stdout) return;
-  const [pressed, selected] = res.stdout.split('\n');
-  if (!selected) return;
-  const id = selected.split('\t')[0];
-  const pin = pins.find(p => p.id === id);
-  if (!pin) return;
-  if (pressed === 'ctrl-d') {
-    store.remove(pin.id);
-    console.log(c(C.green, '✓') + ` unpinned ${displayName(pin) || pin.id.slice(0, 8)}`);
-    const remaining = store.list();
-    if (remaining.length) return fzfInteractive(remaining.sort((a, b) => new Date(b.pinned_at) - new Date(a.pinned_at)));
-    return;
-  }
-  resumeAndExit(pin);
-}
-
-// Precompute everything render()/search touch on disk (title, existence, meta line,
-// searchable text) ONCE per pin. Previously each of these hit the filesystem on every
-// keypress for every visible row — the source of the picker's lag. The transcript
-// content is folded into the search haystack so search reaches into the chat itself,
-// not just the title/note.
-function enrichPin(p) {
-  const file = session.transcriptPath(p);
-  const info = session.readSessionInfo(file);
-  const name = info.customTitle || info.aiTitle || p.name || null;
-  return {
-    ...p,
-    _name: name,
-    _exists: !!file,
-    _meta: metaLine(p),
-    _preview: (info.searchText || '').slice(0, 100).trim(),
-    _search: [name || '', p.note || '', p.cwd || '', info.searchText || ''].join(' ').toLowerCase(),
-  };
-}
-
-function nodeTui(initialPins) {
-  return new Promise((resolve) => {
-    let pins = initialPins.map(enrichPin);
-    let cursor = -1;
-    let inSearch = false;
-    let query = '';
-    let cleaned = false;
-    let scrollTop = 0;
-    let lastUnpinned = null; // { pin, index } — most recent unpin, restorable with `u`
-
-    const enterScreen = () => process.stdout.write('\x1b[?1049h\x1b[?25l');
-    const exitScreen = () => process.stdout.write('\x1b[?25h\x1b[?1049l');
-    const truncate = (s, n) => (s.length > n ? s.slice(0, Math.max(1, n - 1)) + '…' : s);
-
-    const getVisible = () => {
-      if (!query) return pins;
-      // All terms must match (AND), each anywhere in the haystack — lets you narrow
-      // with a few remembered words ("stripe capture mobile") across title/note/content.
-      const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-      return pins.filter(p => terms.every(t => p._search.includes(t)));
-    };
-
-    const render = () => {
-      const visible = getVisible();
-      const rows = process.stdout.rows || 24;
-      const cols = process.stdout.columns || 80;
-
-      // Master-detail: every pin is one compact line; only the focused row expands
-      // (cwd + note + preview). Keeps a big pin list scannable instead of a wall of text.
-      // Collapsed rows are 1 line; the focused row adds up to 3 — reserve slack for that.
-      const vp = Math.max(3, rows - 8);
-      if (cursor === -1) scrollTop = 0;
-      else {
-        if (cursor < scrollTop) scrollTop = cursor;
-        if (cursor >= scrollTop + vp) scrollTop = cursor - vp + 1;
-      }
-      scrollTop = Math.min(scrollTop, Math.max(0, visible.length - vp));
-      const end = Math.min(visible.length, scrollTop + vp);
-
-      // Hint legend: keys pop in cyan, labels stay default-color (readable),
-      // only the `·` separators are dim. The `ctrl-u undo` slot is dim until an
-      // undo is available — then the key lights yellow.
-      const k = (s) => c(C.cyan, s);
-      const sep = c(C.dim, ' · ');
-      let segments;
-      if (inSearch) {
-        segments = [`type to filter`, `${k('↑/↓')} move`, `${k('enter')} resume`, `${k('esc')} clear`];
-      } else {
-        segments = [`${k('↑/↓')} navigate`, `${k('enter')} resume`, `${k('/')} search`, `${k('ctrl-d')} unpin`, `${k('q')} quit`];
-      }
-      let hintLine = segments.join(sep);
-      if (!inSearch) {
-        const undoSeg = lastUnpinned ? `${c(C.yellow, 'ctrl-u')} undo` : c(C.dim, 'ctrl-u undo');
-        hintLine += sep + undoSeg;
-      }
-
-      let out = '\x1b[H';
-      let header = c(C.bold, 'claude-pin') + '   ' + hintLine;
-      if (visible.length > vp) header += c(C.dim, `   ${scrollTop + 1}–${end} of ${visible.length}`);
-      out += header + '\x1b[K\n';
-      if (inSearch || query) {
-        const caret = inSearch ? c(C.cyan, '▏') : '';
-        out += c(C.dim, '  search: ') + query + caret + '\x1b[K\n';
-      }
-      out += '\x1b[K\n';
-
-      if (!visible.length) {
-        const empty = query ? '  (no matches)' : (lastUnpinned ? '  (no pins — press ctrl-u to undo)' : '  (no pins left)');
-        out += c(C.gray, empty) + '\x1b[K\n';
-      } else {
-        for (let i = scrollTop; i < end; i++) {
-          const p = visible[i];
-          const focused = i === cursor;
-          // No arrow — the dot IS the focus marker. Green ● on the focused row,
-          // dim · elsewhere. Red ✗ overrides on any row when the transcript is gone
-          // (health beats focus).
-          let dot;
-          if (!p._exists) dot = c(C.red, '✗');
-          else if (focused) dot = c(C.green, '●');
-          else dot = c(C.dim, '·');
-          const nameStr = truncate(p._name || '(unnamed)', 50);
-          const name = focused ? c(C.bold, nameStr) : nameStr;
-          const noteMark = p.note ? c(C.cyan, ' ✎') : '';
-          out += `${dot} ${name}${noteMark}  ${c(C.gray, '· ' + relTime(p.pinned_at))}  ${c(C.gray, p.id.slice(0, 8))}\x1b[K\n`;
-          if (focused) {
-            out += `   ${c(C.dim, p._meta)}\x1b[K\n`;
-            if (p.note) out += `   ${c(C.cyan, truncate('› ' + p.note, cols - 5))}\x1b[K\n`;
-            if (p._preview) out += `   ${c(C.gray, truncate('“' + p._preview + '”', cols - 5))}\x1b[K\n`;
-          }
-        }
-      }
-      out += '\x1b[J';
-      process.stdout.write(out);
-    };
-
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      if (process.stdin.isTTY) process.stdin.setRawMode(false);
-      process.stdin.pause();
-      process.stdin.removeListener('data', onKey);
-      exitScreen();
-    };
-    process.on('exit', cleanup);
-    process.on('SIGINT', () => { cleanup(); process.exit(130); });
-    process.on('SIGTERM', () => { cleanup(); process.exit(143); });
-
-    const doUnpin = () => {
-      const visible = getVisible();
-      if (cursor === -1 || !visible[cursor]) return;
-      const target = visible[cursor];
-      const index = pins.findIndex(p => p.id === target.id);
-      store.remove(target.id);
-      lastUnpinned = { pin: target, index };
-      pins = pins.filter(p => p.id !== target.id);
-      const newVisible = getVisible();
-      if (!pins.length) { render(); return; } // keep the picker open so ctrl-u can undo the last one
-      if (!newVisible.length) cursor = -1;
-      else if (cursor >= newVisible.length) cursor = newVisible.length - 1;
-      render();
-    };
-    const doUndo = () => {
-      if (!lastUnpinned) return;
-      const { pin, index } = lastUnpinned;
-      // Re-persist (strip the cached _-prefixed display fields) and restore in place.
-      const data = store.load();
-      if (!data.pins.some(p => p.id === pin.id)) {
-        const { _name, _exists, _meta, _preview, _search, ...bare } = pin;
-        data.pins.push(bare);
-        store.save(data);
-      }
-      const at = Math.min(Math.max(index, 0), pins.length);
-      pins.splice(at, 0, pin);
-      lastUnpinned = null;
-      const visibleNow = getVisible();
-      cursor = visibleNow.findIndex(p => p.id === pin.id);
-      if (cursor === -1) cursor = 0;
-      render();
-    };
-
-    const onKey = (chunk) => {
-      const k = chunk.toString();
-      if (k === '\x03') { cleanup(); resolve(); return; }
-      if (k === '\x04') { doUnpin(); return; } // ctrl-d: unpin (works while searching too)
-      if (k === '\x15') { doUndo(); return; }  // ctrl-u: undo (works while searching too)
-
-      if (inSearch) {
-        if (k === '\x1b') { query = ''; inSearch = false; cursor = -1; render(); return; }
-        // Arrow keys move focus through the filtered list without leaving search —
-        // type to narrow, then arrow straight down to the row you want.
-        if (k === '\x1b[A' || k === '\x1bOA') {
-          const v = getVisible();
-          if (v.length) cursor = cursor === -1 ? v.length - 1 : Math.max(0, cursor - 1);
-          render(); return;
-        }
-        if (k === '\x1b[B' || k === '\x1bOB') {
-          const v = getVisible();
-          if (v.length) cursor = cursor === -1 ? 0 : Math.min(v.length - 1, cursor + 1);
-          render(); return;
-        }
-        if (k === '\r' || k === '\n') {
-          // Resume from inside search — no need to exit search first. Picks the
-          // focused row, or the top of the filtered list if the user typed and
-          // hit enter without arrowing (the common "narrow then go" case).
-          const v = getVisible();
-          if (!v.length) { inSearch = false; render(); return; }
-          const target = cursor !== -1 ? v[cursor] : v[0];
-          if (!target) { inSearch = false; render(); return; }
-          cleanup();
-          process.stdout.write('\n');
-          resumeAndExit(target);
-          return;
-        }
-        if (k === '\x7f' || k === '\x08') { query = query.slice(0, -1); cursor = -1; render(); return; }
-        // Don't let an arrow's "[A"/"OB" tail leak into the query as literal chars.
-        if (/^[\x20-\x7e]+$/.test(k) && !k.startsWith('\x1b')) { query += k; cursor = -1; render(); return; }
-        return;
-      }
-
-      if (k === 'q' || k === '\x1b') { cleanup(); resolve(); return; }
-      if (k === '/') { inSearch = true; render(); return; }
-
-      const visible = getVisible();
-      if (k === '\x1b[A' || k === '\x1bOA' || k === 'k') {
-        if (!visible.length) return;
-        cursor = cursor === -1 ? visible.length - 1 : Math.max(0, cursor - 1);
-        render(); return;
-      }
-      if (k === '\x1b[B' || k === '\x1bOB' || k === 'j') {
-        if (!visible.length) return;
-        cursor = cursor === -1 ? 0 : Math.min(visible.length - 1, cursor + 1);
-        render(); return;
-      }
-      if (k === '\r' || k === '\n') {
-        // Resume the focused row directly — no two-stage select.
-        if (cursor === -1 || !visible[cursor]) return;
-        cleanup();
-        process.stdout.write('\n');
-        resumeAndExit(visible[cursor]);
-        return;
-      }
-      if (k === 'd' || k === 'x') { doUnpin(); return; }
-      if (k === 'u') { doUndo(); return; }
-    };
-
-    if (process.stdin.isTTY) process.stdin.setRawMode(true);
-    process.stdin.resume();
-    process.stdin.on('data', onKey);
-    enterScreen();
-    render();
-  });
-}
-
-function addTui(items, originallyPinned) {
-  return new Promise((resolve) => {
-    let cursor = -1;
-    const toggled = new Set();
-    let cleaned = false;
-    let scrollTop = 0;
-
-    const enterScreen = () => process.stdout.write('\x1b[?1049h\x1b[?25l');
-    const exitScreen = () => process.stdout.write('\x1b[?25h\x1b[?1049l');
-
-    const finalPinned = (id) => {
-      const orig = originallyPinned.has(id);
-      return toggled.has(id) ? !orig : orig;
-    };
-
-    const viewportSize = () => {
-      const rows = process.stdout.rows || 24;
-      return Math.max(4, Math.floor((rows - 4) / 2));
-    };
-
-    const render = () => {
-      const vp = viewportSize();
-      if (cursor !== -1) {
-        if (cursor < scrollTop) scrollTop = cursor;
-        if (cursor >= scrollTop + vp) scrollTop = cursor - vp + 1;
-      }
-      const end = Math.min(items.length, scrollTop + vp);
-      const pendingPin = [...toggled].filter(id => !originallyPinned.has(id)).length;
-      const pendingUnpin = [...toggled].filter(id => originallyPinned.has(id)).length;
-      let out = '\x1b[H';
-      let header = c(C.bold, 'claude-pin · add');
-      if (pendingPin || pendingUnpin) {
-        const parts = [];
-        if (pendingPin) parts.push(`+${pendingPin}`);
-        if (pendingUnpin) parts.push(`-${pendingUnpin}`);
-        header += c(C.yellow, '   ' + parts.join(' '));
-      }
-      header += c(C.dim, `   showing ${scrollTop + 1}–${end} of ${items.length}`);
-      out += header + '\x1b[K\n';
-      out += c(C.dim, '  ↑/↓ navigate · space: toggle · enter: apply · esc/q: cancel') + '\x1b[K\n';
-      out += '\x1b[K\n';
-      for (let i = scrollTop; i < end; i++) {
-        const it = items[i];
-        const focused = i === cursor;
-        const pinned = finalPinned(it.id);
-        const prefix = focused ? c(C.cyan, '▸ ') : '  ';
-        const dot = pinned ? c(C.green, '●') : c(C.dim, '·');
-        const rawTitle = it.title || c(C.gray, '(no title)');
-        const title = focused ? c(C.bold, rawTitle) : rawTitle;
-        const idStr = c(C.gray, it.id.slice(0, 8));
-        const meta = c(C.dim, shortenCwd(it.cwd) + ' · ' + relTime(new Date(it.mtimeMs).toISOString()));
-        out += `${prefix}${dot} ${title} ${idStr}\x1b[K\n    ${meta}\x1b[K\n`;
-      }
-      out += '\x1b[J';
-      process.stdout.write(out);
-    };
-
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      if (process.stdin.isTTY) process.stdin.setRawMode(false);
-      process.stdin.pause();
-      process.stdin.removeListener('data', onKey);
-      exitScreen();
-    };
-    process.on('exit', cleanup);
-    process.on('SIGINT', () => { cleanup(); process.exit(130); });
-
-    const onKey = (chunk) => {
-      const k = chunk.toString();
-      if (k === '\x03' || k === 'q' || k === '\x1b') {
-        cleanup();
-        if (toggled.size) console.log(c(C.gray, `cancelled (${toggled.size} pending change${toggled.size === 1 ? '' : 's'} discarded)`));
-        resolve(); return;
-      }
-      if (k === '\x1b[A' || k === '\x1bOA' || k === 'k') {
-        cursor = cursor === -1 ? items.length - 1 : Math.max(0, cursor - 1);
-        render(); return;
-      }
-      if (k === '\x1b[B' || k === '\x1bOB' || k === 'j') {
-        cursor = cursor === -1 ? 0 : Math.min(items.length - 1, cursor + 1);
-        render(); return;
-      }
-      if (k === ' ' && cursor !== -1) {
-        const id = items[cursor].id;
-        if (toggled.has(id)) toggled.delete(id); else toggled.add(id);
-        render(); return;
-      }
-      if (k === '\r' || k === '\n') {
-        cleanup();
-        if (!toggled.size) { console.log(c(C.gray, 'no changes')); resolve(); return; }
-        const data = store.load();
-        let pinned = 0, unpinned = 0;
-        for (const id of toggled) {
-          const it = items.find(x => x.id === id);
-          if (!it) continue;
-          if (originallyPinned.has(id)) {
-            data.pins = data.pins.filter(p => p.id !== id);
-            unpinned++;
-          } else {
-            data.pins.push({
-              id: it.id,
-              name: sanitize(it.title) || null,
-              cwd: it.cwd,
-              note: null,
-              pinned_at: new Date().toISOString(),
-            });
-            pinned++;
-          }
-        }
-        store.save(data);
-        if (pinned) console.log(c(C.green, '✓') + ` pinned ${pinned} session${pinned === 1 ? '' : 's'}`);
-        if (unpinned) console.log(c(C.green, '✓') + ` unpinned ${unpinned} session${unpinned === 1 ? '' : 's'}`);
-        resolve();
-      }
-    };
-
-    if (process.stdin.isTTY) process.stdin.setRawMode(true);
-    process.stdin.resume();
-    process.stdin.on('data', onKey);
-    enterScreen();
-    render();
-  });
-}
+const byDate = pins => pins.sort((a, b) => new Date(b.pinned_at) - new Date(a.pinned_at));
 
 function cmdList(args) {
-  const pins = store.list();
+  const pins = byDate(store.list());
   if (!pins.length) {
     console.log(c(C.gray, 'No pinned sessions yet. Use /pin inside a session, or `cpin pin <id>`.'));
     return;
   }
-  pins.sort((a, b) => new Date(b.pinned_at) - new Date(a.pinned_at));
   if (args.plain || !process.stdout.isTTY) return plainList(pins);
-  if (fzfAvailable()) return fzfInteractive(pins);
+  if (onPath('fzf')) return fzfInteractive(pins);
   return nodeTui(pins);
 }
 
-function fzfAvailable() {
-  const r = spawnSync('which', ['fzf'], { stdio: 'ignore' });
-  return r.status === 0;
+function cmdResume(args) {
+  if (!args._.length) return cmdList(args);
+  const id = sessionId(args);
+  const pin = store.list().find(p => p.id === id);
+  if (!pin) fail(`${id} is not pinned. Use: claude --resume ${id}`);
+  resumeAndExit(pin);
 }
 
-function cmdPick(args) {
-  return cmdList(args);
+// Unlike "/" in the picker, this reads the whole conversation of every pin.
+function cmdSearch(args) {
+  const terms = args._.join(' ').toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) fail('Usage: cpin search WORDS');
+  let hits = 0;
+  for (const p of byDate(store.list())) {
+    const info = session.readSessionInfo(session.transcriptPath(p), true);
+    const text = info.searchText;
+    const name = info.customTitle || info.aiTitle || p.name || '(unnamed)';
+    const all = [name, p.note, p.cwd, text].join(' ').toLowerCase();
+    if (!terms.every(t => all.includes(t))) continue;
+    hits++;
+    console.log(`${c(C.bold, name)} ${c(C.gray, p.id.slice(0, 8))}`);
+    const at = text.toLowerCase().indexOf(terms.find(t => text.toLowerCase().includes(t)));
+    if (at !== -1) console.log(`  ${c(C.dim, '…' + text.slice(Math.max(0, at - 40), at + 80) + '…')}`);
+  }
+  if (hits) console.log(c(C.dim, '\nOpen one with: cpin resume ID'));
+  else console.log(c(C.gray, 'No pin contains all of these words.'));
 }
 
 function cmdPrune() {
-  const data = store.load();
-  const kept = [];
   const dropped = [];
-  for (const p of data.pins) {
-    if (session.transcriptPath(p)) kept.push(p);
-    else dropped.push(p);
-  }
-  data.pins = kept;
-  store.save(data);
+  store.update(data => {
+    data.pins = data.pins.filter(p => session.transcriptPath(p) || !dropped.push(p));
+  });
   if (!dropped.length) console.log(c(C.gray, 'Nothing to prune.'));
   else {
     console.log(c(C.yellow, `Pruned ${dropped.length} pin(s) with missing transcripts:`));
-    dropped.forEach(p => console.log(`  - ${p.name || '(unnamed)'} ${c(C.gray, p.id.slice(0, 8))}`));
+    dropped.forEach(p => console.log('  - ' + describe(p)));
   }
-}
-
-function cmdExport(args) {
-  const data = store.load();
-  const json = JSON.stringify(data, null, 2) + '\n';
-  if (args.out) {
-    fs.writeFileSync(args.out, json);
-    console.log(c(C.green, '✓') + ` exported ${data.pins.length} pin(s) to ${args.out}`);
-  } else {
-    process.stdout.write(json);
-  }
-}
-
-function cmdImport(args) {
-  const file = args._[0] || args.file;
-  if (!file) { console.error(c(C.red, 'Usage: cpin import <file> [--replace]')); process.exit(1); }
-  let incoming;
-  try {
-    incoming = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (err) {
-    console.error(c(C.red, `Cannot read/parse ${file}: ${err.message}`));
-    process.exit(1);
-  }
-  const incomingPins = Array.isArray(incoming) ? incoming : incoming && incoming.pins;
-  if (!Array.isArray(incomingPins)) {
-    console.error(c(C.red, 'Not a valid export: expected a pins array or { pins: [...] }.'));
-    process.exit(1);
-  }
-  const data = store.load();
-  if (args.replace) data.pins = [];
-  const seen = new Set(data.pins.map(p => p.id));
-  let added = 0, skipped = 0, invalid = 0;
-  for (const p of incomingPins) {
-    if (!p || !UUID_RE.test(p.id || '')) { invalid++; continue; }
-    if (seen.has(p.id)) { skipped++; continue; }
-    data.pins.push({
-      id: p.id,
-      name: sanitizeName(p.name) || null,
-      cwd: typeof p.cwd === 'string' ? p.cwd : null,
-      note: sanitize(p.note, 1000),
-      pinned_at: typeof p.pinned_at === 'string' ? p.pinned_at : new Date().toISOString(),
-    });
-    seen.add(p.id);
-    added++;
-  }
-  store.save(data);
-  console.log(c(C.green, '✓') + ` imported ${added} pin(s)` +
-    (skipped ? c(C.gray, `, ${skipped} already present`) : '') +
-    (invalid ? c(C.yellow, `, ${invalid} skipped (bad id)`) : ''));
-  // cwd + transcripts are machine-specific — flag that imported pins may not resume here.
-  if (added) console.log(c(C.dim, '  Note: pins resume only on a machine that has the matching transcripts. Run `cpin prune` to drop dead ones.'));
-}
-
-const SKILL_NAMES = ['pin', 'unpin', 'pins', 'note'];
-
-function repoRoot() {
-  return path.resolve(fs.realpathSync(__filename), '..', '..');
-}
-
-// lstat, not exists: a link left behind by an old install points nowhere.
-function linkTarget(p) {
-  try { return fs.readlinkSync(p); } catch { return null; }
-}
-const isOurLink = target => /claude-pin[^/]*\/skills\/[a-z]+$/.test(target || '');
-
-function cmdInstall(args) {
-  const repo = repoRoot();
-  const dir = path.join(store.configDir(), 'skills');
-  fs.mkdirSync(dir, { recursive: true });
-
-  let conflicts = 0;
-  for (const n of SKILL_NAMES) {
-    const src = path.join(repo, 'skills', n);
-    const dst = path.join(dir, n);
-    const target = linkTarget(dst);
-    if (target === src) { console.log(`  ${c(C.gray, '·')} /${n}  ${c(C.gray, '→ already linked')}`); continue; }
-    if (target || fs.existsSync(dst)) {
-      if (!args.force && !isOurLink(target)) {
-        console.log(`  ${c(C.red, '✗')} /${n}  ${c(C.red, '(exists, use --force to replace)')}`);
-        conflicts++;
-        continue;
-      }
-      fs.rmSync(dst, { recursive: true, force: true });
-    }
-    fs.symlinkSync(src, dst, 'dir');
-    console.log(`  ${c(C.green, '✓')} /${n}  ${c(C.gray, '→ ' + dst.replace(os.homedir(), '~'))}`);
-  }
-
-  const which = spawnSync('which', ['cpin'], { encoding: 'utf8' });
-  console.log('');
-  if (which.status === 0) {
-    console.log(c(C.green, '✓') + ' cpin on PATH: ' + which.stdout.trim());
-  } else {
-    console.log(c(C.yellow, '!') + ' cpin is not on your shell PATH yet — the slash commands need it.');
-    console.log(c(C.bold, `    cd ${repo} && npm link`));
-  }
-
-  // Stop hook for auto-suggest. Off by default for plain `cpin install`; opt in
-  // with --with-auto-suggest, opt out of installed hook with --no-auto-suggest.
-  if (args['no-auto-suggest']) {
-    const r = settings.removeStopHook();
-    if (r.removed) console.log(c(C.gray, '·') + ' Stop hook removed');
-  } else if (args['with-auto-suggest']) {
-    const r = settings.installStopHook('cpin suggest-pin');
-    if (r.installed) console.log(c(C.green, '✓') + ' Stop hook installed: you get one message when a session becomes long');
-    else console.log(c(C.gray, '·') + ' Stop hook already present');
-    console.log(c(C.dim, '    tune with: cpin config --min-messages N --min-duration-hours H'));
-  } else {
-    console.log(c(C.dim, '  optional: pass --with-auto-suggest to install the Stop hook that nudges you'));
-    console.log(c(C.dim, '            to pin sessions longer than 4h with 50+ messages'));
-  }
-
-  if (conflicts) process.exit(1);
-  console.log(c(C.dim, '\n  Open any Claude Code session and try /pin'));
-}
-
-function cmdUninstall() {
-  const dir = path.join(store.configDir(), 'skills');
-  for (const n of SKILL_NAMES) {
-    const dst = path.join(dir, n);
-    const target = linkTarget(dst);
-    if (!target && !fs.existsSync(dst)) { console.log(`  ${c(C.gray, '·')} /${n}  (not present)`); continue; }
-    if (isOurLink(target) || target === path.join(repoRoot(), 'skills', n)) {
-      fs.unlinkSync(dst);
-      console.log(`  ${c(C.green, '✓')} /${n}  (symlink removed)`);
-    } else {
-      console.log(`  ${c(C.yellow, '!')} /${n}  (not installed by claude-pin, left alone)`);
-    }
-  }
-  const r = settings.removeStopHook();
-  if (r.removed) console.log(`  ${c(C.green, '✓')} Stop hook removed (${r.removed} entr${r.removed === 1 ? 'y' : 'ies'})`);
-}
-
-function semverGreater(a, b) {
-  const pa = a.split('.').map(n => parseInt(n, 10) || 0);
-  const pb = b.split('.').map(n => parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i++) {
-    if ((pa[i] || 0) > (pb[i] || 0)) return true;
-    if ((pa[i] || 0) < (pb[i] || 0)) return false;
-  }
-  return false;
-}
-
-function cmdUpdate(args) {
-  const pkgPath = path.join(repoRoot(), 'package.json');
-  const current = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
-  console.log(c(C.dim, 'checking npm...'));
-  const view = spawnSync('npm', ['view', 'claude-pin', 'version'], { encoding: 'utf8' });
-  if (view.status !== 0) {
-    console.error(c(C.red, 'failed to check npm: ') + (view.stderr || view.stdout).trim());
-    process.exit(1);
-  }
-  const latest = view.stdout.trim();
-  console.log(`  current: ${c(C.bold, current)}`);
-  console.log(`  latest:  ${c(C.bold, latest)}`);
-  if (current === latest) {
-    console.log(c(C.green, '\n✓ already on the latest version'));
-    return;
-  }
-  if (semverGreater(current, latest)) {
-    console.log(c(C.green, `\n✓ you're ahead of npm (local ${current} > registry ${latest}) — looks like a dev build`));
-    return;
-  }
-  console.log(c(C.yellow, `\n! update available: ${current} → ${latest}`));
-  if (args.check) {
-    console.log(c(C.dim, '  run "cpin update" to install'));
-    return;
-  }
-  let isDev = false;
-  try {
-    const npmRoot = spawnSync('npm', ['root', '-g'], { encoding: 'utf8' }).stdout.trim();
-    const installPath = path.dirname(path.dirname(fs.realpathSync(__filename)));
-    isDev = !installPath.startsWith(npmRoot);
-    if (isDev) {
-      console.log(c(C.yellow, '\n! you appear to be on a dev install (npm link)'));
-      console.log(c(C.dim, `  binary resolves to: ${installPath}`));
-      console.log(c(C.dim, '  to update the published copy:  npm install -g claude-pin@latest'));
-      console.log(c(C.dim, `  to update your dev copy:        cd ${shortenCwd(installPath)} && git pull`));
-      return;
-    }
-  } catch { /* fall through and try the install */ }
-  console.log(c(C.cyan, `\n▶ installing claude-pin@${latest}...`));
-  const install = spawn('npm', ['install', '-g', `claude-pin@${latest}`], { stdio: 'inherit' });
-  install.on('exit', code => {
-    if (code === 0) console.log(c(C.green, `\n✓ updated to ${latest} — next \`cpin\` invocation uses the new version`));
-    process.exit(code ?? 0);
-  });
 }
 
 function cmdDoctor(args) {
+  keep.syncAll(); // adopts pins made before 0.8.0; failures are reported on exit
   const pins = store.list();
-  keep.sync(pins); // adopts pins made before 0.8.0; failures are reported on exit
   const lost = pins.filter(p => !keep.findKept(p.id));
   console.log(c(C.bold, 'claude-pin doctor'));
   console.log(`  store: ${store.storePath()}`);
   console.log(`  pins:  ${pins.length}`);
   console.log(`  transcripts kept: ${pins.length - lost.length} of ${pins.length} in ${session.keptDir()}`);
-  for (const p of lost) console.log(c(C.red, '  ✗') + ` nothing to resume for ${p.name || '(unnamed)'} ${c(C.gray, p.id.slice(0, 8))}`);
+  for (const p of lost) {
+    const why = session.transcriptPath(p) ? 'the transcript exists, but could not be kept' : LOST;
+    console.log(c(C.red, '  ✗ ') + describe(p) + c(C.gray, `: ${why}`));
+  }
   if (args.fix || args.yes) {
     const r = settings.ensureSafeRetention();
     if (r.changed) console.log(c(C.green, `  ✓ set cleanupPeriodDays to ${r.current} (was ${r.previous ?? 'default'}).`));
@@ -1006,74 +322,87 @@ function cmdDoctor(args) {
 }
 
 function help() {
-  console.log(`${c(C.bold, 'cpin')} — keep the Claude Code sessions you pin from being deleted.
+  console.log(`${c(C.bold, 'cpin')}: keep the Claude Code sessions you pin from being deleted.
+
+${c(C.bold, 'Pins:')}
+  cpin                       Picker of your pins (enter resumes one)
+  cpin list [--plain]        The same; --plain prints text
+  cpin resume [ID]           Resume a pin; without ID, the picker
+  cpin add                   Pin or unpin recent sessions from all projects
+  cpin pin [ID] --name X     Pin a session
+  cpin unpin [ID]            Unpin a session
+  cpin note [ID] --text X    Set a note; without --text, clear it
+  cpin search WORDS          Find pins by words in the whole conversation
+  cpin prune                 Remove pins whose transcript is gone
+
+  ID is a session id, or the first characters of it for a pin. Without ID, a command
+  uses the latest session in the current directory.
+
+${c(C.bold, 'Move to another computer:')}
+  cpin export --full FILE [ID...]        Write pins with their chats (all, or these)
+  cpin import FILE [--map OLD=NEW]       Read them; --map changes project directories
+  cpin export [FILE]                     Only the pin list, as JSON
+  cpin import FILE [--replace]           Merge a pin list, or replace yours
 
 ${c(C.bold, 'Setup:')}
-  cpin install [--force]     Symlink /pin /unpin /pins /note into ~/.claude/skills
-                             Pass --with-auto-suggest to also install the Stop hook
-  cpin uninstall             Remove the symlinks and the Stop hook
+  cpin install [--force]     Add /pin /unpin /pins /note to Claude Code
+                             (--with-auto-suggest also adds the reminder for long sessions)
+  cpin uninstall             Remove the slash commands and the reminder
+  cpin config [flags]        Settings of the reminder
   cpin doctor [--fix]        Check pins; --fix sets cleanupPeriodDays to 3650 (keeps ALL sessions)
-  cpin update [--check]      Update to the latest claude-pin from npm
-
-${c(C.bold, 'Usage:')}
-  cpin                       Interactive picker (↑↓ · enter resume · ctrl-d unpin · ctrl-u undo · q quit)
-  cpin list                  Same as above; --plain for static output
-  cpin pin [id] --name X     Pin a session (defaults to most recent in cwd)
-  cpin unpin [id]            Unpin (defaults to most recent in cwd)
-  cpin add                   Pin/unpin from a picker of recent sessions across all projects
-  cpin note <id> --text X    Set/clear a free-text note on a pin
-  cpin prune                 Drop pins whose transcript is gone
-  cpin export [--out FILE]   Print/write the pin store (backup)
-  cpin import FILE [--replace] Merge pins from a backup (--replace overwrites)
-  cpin config [flags]        View/change settings (auto-suggest thresholds)
-  cpin help                  This message
+  cpin update [--check]      Update claude-pin from npm
+  cpin version | help
 `);
 }
 
 const cmds = {
-  install: cmdInstall, uninstall: cmdUninstall,
-  pin: cmdPin, 'pin-current': cmdPin,
-  unpin: cmdUnpin, 'unpin-current': cmdUnpin,
-  add: cmdAdd, discover: cmdAdd,
-  note: cmdNote,
-  list: cmdList, ls: cmdList,
-  pick: cmdPick, resume: cmdPick,
-  prune: cmdPrune,
+  list: cmdList, resume: cmdResume, add: cmdAdd,
+  pin: cmdPin, unpin: cmdUnpin, note: cmdNote, search: cmdSearch, prune: cmdPrune,
   export: cmdExport, import: cmdImport,
-  update: cmdUpdate, upgrade: cmdUpdate,
-  config: cmdConfig,
+  install: cmdInstall, uninstall: cmdUninstall, config: cmdConfig, doctor: cmdDoctor, update: cmdUpdate,
+  version: () => console.log(version()), help,
+  // Used by the Stop hook.
   'suggest-pin': cmdSuggestPin,
-  doctor: cmdDoctor,
-  help, '--help': help, '-h': help,
+  // Older names, kept for good.
+  ls: cmdList, pick: cmdResume, discover: cmdAdd, upgrade: cmdUpdate,
+  'pin-current': cmdPin, 'unpin-current': cmdUnpin,
+  '--help': help, '-h': help, '--version': () => console.log(version()), '-v': () => console.log(version()),
 };
-
-const [, , cmd, ...rest] = process.argv;
-const argv = parseArgs(rest);
 
 // Every command ends here, also after a resumed session closes: whatever the pin
 // list looks like now, the kept transcripts must match it.
-process.on('exit', () => {
-  let failed = [];
-  try { failed = keep.sync(store.list()); } catch { /* unreadable store, already reported */ }
-  for (const f of failed) console.error(c(C.red, `! could not keep the transcript of ${f.id.slice(0, 8)}: `) + f.message);
-  if (failed.length && !process.exitCode) process.exitCode = 1;
+function syncAtExit() {
+  try {
+    const failed = keep.syncAll();
+    for (const f of failed) console.error(c(C.red, `! could not keep the transcript of ${f.id.slice(0, 8)}: `) + f.message);
+    if (failed.length && !process.exitCode) process.exitCode = 1;
+  } catch (err) {
+    console.error(c(C.red, '! could not check the kept transcripts: ') + stripControl(err.message));
+  }
+}
+
+function onError(err) {
+  console.error(c(C.red, 'Error: ') + stripControl(err.message));
+  process.exit(1);
+}
+// Errors in a picker: leave its screen first, or nobody sees the message.
+process.on('uncaughtException', err => {
+  if (process.stdout.isTTY) process.stdout.write('\x1b[?25h\x1b[?1049l');
+  onError(err);
 });
 
+const [, , cmd = 'list', ...rest] = process.argv;
 try {
-  if (!cmd) {
-    cmdList(parseArgs([]));
-  } else if (rest[0] === '--help' || rest[0] === '-h') {
+  if (!Object.hasOwn(cmds, cmd)) {
+    console.error(c(C.red, `Unknown command: ${stripControl(cmd)}`));
     help();
-  } else {
-    const handler = cmds[cmd];
-    if (!handler) {
-      console.error(c(C.red, `Unknown command: ${cmd}`));
-      help();
-      process.exit(1);
-    }
-    handler(argv);
+    process.exit(1);
+  }
+  if (cmds[cmd] === help || rest[0] === '--help' || rest[0] === '-h') help();
+  else {
+    process.on('exit', syncAtExit);
+    cmds[cmd](parseArgs(rest));
   }
 } catch (err) {
-  console.error(c(C.red, 'Error: ') + err.message);
-  process.exit(1);
+  onError(err);
 }
