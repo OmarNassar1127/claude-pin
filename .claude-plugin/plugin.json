@@ -1,7 +1,7 @@
 {
   "name": "cpin",
   "description": "Keep the Claude Code sessions you pin from being deleted. Adds /cpin:pin, /cpin:unpin, /cpin:pins and /cpin:note.",
-  "version": "0.8.0",
+  "version": "1.0.0",
   "author": {
     "name": "Omar Nassar"
   }

@@ -1,7 +1,7 @@
 {
   "name": "claude-pin",
-  "version": "0.8.0",
-  "description": "Keep the Claude Code sessions you pin from being deleted after 30 days. Adds /pin, /unpin, /pins and /note, plus the cpin CLI with a picker.",
+  "version": "1.0.0",
+  "description": "Keep the Claude Code sessions you pin from being deleted after 30 days, and move them to another computer. Adds /pin, /unpin, /pins and /note, plus the cpin CLI with a picker.",
   "scripts": {
     "test": "node --test"
   },
@@ -39,7 +39,9 @@
     ".claude-plugin/",
     "README.md",
     "LICENSE",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "PRIVACY.md"
   ],
   "engines": {
     "node": ">=18"

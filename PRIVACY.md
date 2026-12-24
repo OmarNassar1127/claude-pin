@@ -4,16 +4,17 @@
 
 ## What `claude-pin` reads
 
-- `~/.claude/projects/*/<session-id>.jsonl`: transcripts of the sessions you pin. `cpin add` also reads the most recent sessions of all projects (50 by default) to show their titles. The optional reminder hook reads the transcript of the current session.
+- `~/.claude/projects/*/<session-id>.jsonl`, and the subagent transcripts and large tool outputs next to it: the sessions you pin. `cpin add` also reads the most recent sessions of all projects (50 by default) to show their titles. The optional reminder hook reads the transcript of the current session.
 - `~/.claude/settings.json`: to show or change the settings below.
 
 ## What `claude-pin` writes
 
 - `~/.claude/pinned-sessions.json`: your pin list, with id, name, working directory, note and date.
-- `~/.claude/pinned-transcripts/`: a hard link to (or a copy of) the transcript of each pinned session. This keeps the full conversation after Claude Code deletes the original, until you unpin.
-- `~/.claude/projects/`: when you resume or unpin a session that Claude Code deleted, its transcript is put back here.
+- `~/.claude/pinned-transcripts/`: hard links to (or copies of) the files of each pinned session. This keeps the full conversation after Claude Code deletes the original, until you unpin.
+- `~/.claude/projects/`: when you resume or unpin a session that Claude Code deleted, its files are put back here. `cpin import` also updates a chat here if the imported file has newer messages.
 - `~/.claude/skills/{pin,unpin,pins,note}`: links to the package, created by `cpin install`.
 - `~/.claude/settings.json`: only when you run `cpin doctor --fix` (`cleanupPeriodDays`), or add or remove the reminder hook.
+- The file you name in `cpin export`. With `--full` it holds the full conversations of your pins, not encrypted.
 - An empty marker file in the system temp directory for each session that got the reminder.
 
 ## What `claude-pin` sends

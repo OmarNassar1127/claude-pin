@@ -4,6 +4,42 @@ All notable changes to claude-pin are documented here.
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## 1.0.0 (2026-12-24)
+
+Upgrade: install the new version and run `cpin` once. Your pins, notes and slash commands stay as they are. The first `cpin` command makes a link to each transcript that still exists. If you come from 0.7 or earlier, some transcripts can be gone, because those versions did not keep them. `cpin list` marks these pins with a red `✗`, and `cpin prune` removes them. Then read the 0.8.0 section too.
+
+### Added
+
+- **Move pinned chats to another computer.** `cpin export --full FILE` writes pins with their conversations, subagent transcripts and large tool outputs to one file. `cpin import FILE` reads it on the other computer, and `cpin` resumes the chat there. If a project directory has another path, `cpin` asks for it, or you give it with `--map OLD=NEW`. You can move a chat back: newer messages are added, and a chat that continued on both computers is left alone.
+- `cpin search WORDS` searches the whole conversation of all pins. The picker searches only the first part.
+- `cpin resume ID` resumes a pin without the picker.
+- Commands accept the short id that `cpin list` shows.
+- `cpin version`.
+- SECURITY.md, and a section in the README about what stays the same in 1.x.
+
+### Changed
+
+- A pin now also keeps subagent transcripts and large tool outputs. Without them, Claude cannot continue a subagent or read back a large output.
+- `cpin export FILE` is the same as `cpin export --out FILE`. All older command names still work.
+- `cpin list --plain` explains the red `✗`.
+
+### Security
+
+- `/pin` and `/note`: text that contained the end marker of the heredoc could run shell commands. Claude Code blocked this in its default permission mode, but not if all Bash commands were allowed. Do not paste text that you do not trust after a slash command of an older version.
+- The pin list and exports were readable by other users of the computer (mode 0644). They are now 0600, and `pinned-transcripts/` is always 0700.
+- `cpin export` wrote through a symlink at the target path. It now replaces it.
+- `cpin update` asked the registry that a `.npmrc` in the current directory named. It now runs in the home directory.
+- Escape sequences could reach the terminal through the error message for a damaged import file, and through names and notes from before 0.7.7.
+
+### Fixed
+
+- When Claude Code replaced a transcript by a compacted one, messages after that were not kept. Both versions are now kept.
+- Two `cpin` commands at the same moment could lose a pin.
+- A broken symlink in `pinned-transcripts/` stopped all pins from being kept, without a message. A symlink to a directory was followed.
+- After a move with `/cd`, `/pin` did not update the directory of the pin.
+- A pin list with an unknown structure was replaced by an empty one. It is now left alone, with an error.
+- `cpin` works on Linux systems without `which`.
+
 ## 0.8.0 (2026-12-24)
 
 ### Fixed
